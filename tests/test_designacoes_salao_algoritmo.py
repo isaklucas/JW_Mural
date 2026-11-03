@@ -14,6 +14,7 @@ from process.designacoes_salao import DesignacoesSalao
 AV = [f"AV {i}" for i in range(6)]
 MIC = AV[:3] + [f"Mic {i}" for i in range(8)]
 IND = [f"Ind {i}" for i in range(15)]
+ANCIAOS = [f"Ind {i}" for i in range(6)]
 
 
 @pytest.fixture
@@ -21,6 +22,7 @@ def candidatos(monkeypatch):
     listas = {"audio_video": AV, "microfone": MIC, "indicador": IND}
     monkeypatch.setattr(mod, "listar_candidatos_salao_ordenados", lambda p: list(listas[p]))
     monkeypatch.setattr(mod, "listar_designacoes_salao", lambda: [])
+    monkeypatch.setattr(mod, "listar_ancios", lambda: list(ANCIAOS))
     return listas
 
 
@@ -81,3 +83,20 @@ def test_historico_evita_quem_serviu_na_ultima_reuniao(candidatos, monkeypatch):
     monkeypatch.setattr(mod, "listar_designacoes_salao", lambda: historico)
     primeira = _gerar()[0]
     assert not {"AV 0", "AV 1", "Mic 0", "Mic 1", "Ind 0", "Ind 1"} & set(_nomes_semana(primeira))
+
+
+def test_anciao_no_maximo_uma_vez_por_mes(candidatos):
+    r = _gerar()
+    por_mes = Counter()
+    for s in r:
+        mes = s["data"][3:]
+        for n in _nomes_semana(s):
+            if n in ANCIAOS:
+                por_mes[(n, mes)] += 1
+    assert por_mes and max(por_mes.values()) == 1, por_mes
+
+
+def test_dois_anciaos_nunca_juntos_nos_indicadores(candidatos):
+    for s in _gerar():
+        ind = [n.strip() for n in s["indicadores"].split("/")]
+        assert sum(n in ANCIAOS for n in ind) <= 1, s

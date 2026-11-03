@@ -1,8 +1,11 @@
 import datetime
+import logging
 import random
 from collections import defaultdict
 
-from database import listar_candidatos_salao_ordenados, listar_designacoes_salao
+from database import listar_ancios, listar_candidatos_salao_ordenados, listar_designacoes_salao
+
+logger = logging.getLogger(__name__)
 
 
 # Pesos da pontuação (menor pontuação = escolhido). Ver _pontuar.
@@ -16,6 +19,7 @@ MESES_JANELA = 4          # meses salvos anteriores usados como histórico
 RUIDO = 3.0               # aleatoriedade para mesclar empates
 PESO_HISTORICO = 0.3      # contagens do histórico valem menos que as da rodada
                           # (evita "compensar" demais quem fez pouco antes)
+MAX_ANCIAO_MES = 1        # ancião: no máximo 1 designação de salão por mês
 
 # Função lógica de cada campo da semana (áudio e vídeo dividem a mesma lista).
 FUNCOES = ("audio", "video", "microfone", "indicadores")
@@ -149,10 +153,17 @@ class DesignacoesSalao:
         return score
 
     @staticmethod
-    def _escolher(candidatos, funcao, idx, estado, ocupados, rng, parceiro=None):
+    def _escolher(candidatos, funcao, idx, estado, ocupados, rng, parceiro=None, vetados=()):
+        """vetados: regra de preferência forte — só é ignorada se não sobrar mais ninguém."""
         livres = [n for n in candidatos if n not in ocupados]
         if not livres:
             return ""
+        permitidos = [n for n in livres if n not in vetados]
+        if permitidos:
+            livres = permitidos
+        else:
+            logger.warning(f"Salão: sem candidato fora das regras de ancião para '{funcao}' "
+                           f"(reunião {idx}); usando {livres}")
         return min(
             livres,
             key=lambda n: DesignacoesSalao._pontuar(n, funcao, idx, estado, parceiro)
@@ -169,7 +180,9 @@ class DesignacoesSalao:
         já trabalharam juntas. Considera os últimos meses já salvos como histórico.
 
         Regras fixas: ninguém tem duas funções no mesmo dia; impedimentos
-        ({nome: set("DD/MM/AAAA")}) são respeitados.
+        ({nome: set("DD/MM/AAAA")}) são respeitados; ancião trabalha no máximo
+        MAX_ANCIAO_MES vez(es) por mês e nunca forma dupla de indicadores com
+        outro ancião (só relaxadas se não houver mais ninguém disponível).
         historico: lista de docs de designacoes_salao (padrão: lê do banco).
         seed: semente para resultados reprodutíveis (testes).
         """
@@ -178,6 +191,8 @@ class DesignacoesSalao:
         av = listar_candidatos_salao_ordenados("audio_video") or []
         mic = listar_candidatos_salao_ordenados("microfone") or []
         ind = listar_candidatos_salao_ordenados("indicador") or []
+
+        anciaos = set(listar_ancios() or [])
 
         estado = _Estado()
         anteriores = DesignacoesSalao._historico_recente(semanas_info, historico)
@@ -188,26 +203,40 @@ class DesignacoesSalao:
         def disp(lista, data):
             return [n for n in lista if data not in impedimentos.get(n, set())]
 
-        escolher = DesignacoesSalao._escolher
+        anciao_no_mes = defaultdict(int)  # (nome, ano, mes) -> qtd
+
+        def vetados_anciao(mes, parceiro=None, funcao=None):
+            vet = {n for n in anciaos if anciao_no_mes[(n, *mes)] >= MAX_ANCIAO_MES}
+            if funcao == "indicadores" and parceiro in anciaos:
+                vet |= anciaos
+            return vet
+
+        def escolher(lista, funcao, idx, ocupados, mes, parceiro=None):
+            nome = DesignacoesSalao._escolher(
+                lista, funcao, idx, estado, ocupados, rng, parceiro,
+                vetados_anciao(mes, parceiro, funcao))
+            if nome in anciaos:
+                anciao_no_mes[(nome, *mes)] += 1
+            ocupados.add(nome)
+            return nome
+
         result = []
         for k, s in enumerate(semanas_info):
             idx = base + k
             data = s["data"]
+            d = _parse_data(data)
+            mes = (d.year, d.month)
             ocupados = set()
             av_f, mic_f, ind_f = disp(av, data), disp(mic, data), disp(ind, data)
 
             # Áudio/vídeo primeiro: lista menor, mais disputada.
-            audio = escolher(av_f, "audio", idx, estado, ocupados, rng)
-            ocupados.add(audio)
-            video = escolher(av_f, "video", idx, estado, ocupados, rng, parceiro=audio)
-            ocupados.add(video)
+            audio = escolher(av_f, "audio", idx, ocupados, mes)
+            video = escolher(av_f, "video", idx, ocupados, mes, parceiro=audio)
 
             duplas = {}
             for funcao, lista in (("microfone", mic_f), ("indicadores", ind_f)):
-                a = escolher(lista, funcao, idx, estado, ocupados, rng)
-                ocupados.add(a)
-                b = escolher(lista, funcao, idx, estado, ocupados, rng, parceiro=a)
-                ocupados.add(b)
+                a = escolher(lista, funcao, idx, ocupados, mes)
+                b = escolher(lista, funcao, idx, ocupados, mes, parceiro=a)
                 duplas[funcao] = " / ".join(n for n in (a, b) if n)
 
             semana = {
