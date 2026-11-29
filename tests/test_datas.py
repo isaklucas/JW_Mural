@@ -18,6 +18,8 @@ D = datetime.date
     ("Semana 3 de Março de 2026", D(2026, 3, 15)),
     ("Semana 1 de Marco de 2026", D(2026, 3, 1)),              # sem cedilha
     ("2026-03-02", D(2026, 3, 2)),                             # ISO
+    ("08/08/2026", D(2026, 8, 8)),                             # salão dd/mm/aaaa
+    ("5/9/2026", D(2026, 9, 5)),
 ])
 def test_formatos_conhecidos(texto, esperado):
     assert parse_data_historico(texto) == esperado

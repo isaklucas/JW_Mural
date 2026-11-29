@@ -8,6 +8,7 @@
     "7 de novembro de 2026"                  -> 2026-11-07  (Minutas)
     "Semana 3 de Março de 2026"              -> 2026-03-15  (fallback: semana N do mês)
     "2026-03-02"                             -> 2026-03-02  (ISO / campo data_iso)
+    "08/08/2026"                             -> 2026-08-08  (salão: dd/mm/aaaa)
     "Semana 1 de 2026"                       -> None        (sem mês; ano = 2026)
 
 Módulo puro (sem banco): pode ser importado por process/, services/ e testes.
@@ -22,6 +23,7 @@ MESES = {
 }
 
 _RE_ISO = re.compile(r'^\s*(\d{4})-(\d{2})-(\d{2})')
+_RE_BR = re.compile(r'^\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*$')
 _RE_ANO = re.compile(r'\b(\d{4})\b')
 _RE_MES = re.compile(r'\b(' + '|'.join(MESES) + r')\b')
 # "Semana 3 de Março de 2026": N é o índice da semana no mês, não o dia.
@@ -55,10 +57,11 @@ def parse_data_historico(texto, ano_padrao=None):
 
     m = _RE_ISO.match(texto)
     if m:
-        try:
-            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError:
-            return None
+        return _data_segura(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+    m = _RE_BR.match(texto)
+    if m:
+        return _data_segura(int(m.group(3)), int(m.group(2)), int(m.group(1)))
 
     norm = _normalizar(texto)
     ano = ano_do_texto(norm) or ano_padrao
