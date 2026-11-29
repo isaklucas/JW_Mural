@@ -8,8 +8,8 @@ from database import db_ops
 import tkinter as tk
 from tkinter import simpledialog
 from enum import Enum
-import datetime
 import process.webscrapper as webscrapper
+import process.semana_meio as semana_meio
 import util.janelas as janela
 from docx import Document
 from docx.shared import Pt
@@ -27,7 +27,13 @@ class s140:
 
         listaSoupSemanas = s140.buscarSoupDasSemnas(urlEv, qntdSemanas, progress_cb)
 
-        partesPorSemana = s140.extrair_partes(listaSoupSemanas, progress_cb)
+        # Segunda-feira esperada de cada semana, pela semana ISO da URL (.../YYYY/W):
+        # é a referência para dar ano ao rótulo "2-8 DE MARÇO" (ver semana_meio).
+        # Mesmas segundas-feiras usadas para montar as URLs em buscarSoupDasSemnas.
+        semanasUrl = semana_meio.semanas_da_url(urlEv, len(listaSoupSemanas))
+        datasReferencia = [segunda for _, segunda in semanasUrl] if semanasUrl else None
+
+        partesPorSemana = s140.extrair_partes(listaSoupSemanas, progress_cb, datasReferencia)
 
         if preencherPubs:
             if gerarComPublicadores:
@@ -76,7 +82,9 @@ class s140:
             
         
         
-    def extrair_partes(listaSoupSemanas, progress_cb=None):
+    def extrair_partes(listaSoupSemanas, progress_cb=None, datasReferencia=None):
+        """`datasReferencia[idx]` (opcional) = segunda-feira esperada do soup idx;
+        com ela cada semana ganha `data_inicio` (ISO do 1º dia, com o ano certo)."""
         listaPartesPorSemana = []
         total = len(listaSoupSemanas)
         for idx, soup in enumerate(listaSoupSemanas):
@@ -269,6 +277,9 @@ class s140:
                         'estudo': estudo,
                         'canticoFinal': canticoFinal
                     }
+                    referencia = datasReferencia[idx] if datasReferencia and idx < len(datasReferencia) else None
+                    if referencia:
+                        parteSemana['data_inicio'] = semana_meio.data_inicio_semana(semana, referencia).isoformat()
                     print(parteSemana)
                     listaPartesPorSemana.append(parteSemana)
         
@@ -297,13 +308,22 @@ class s140:
         linkSemanas = []
         listaSoupSemanas = []
 
+        # URLs a partir da segunda-feira real de cada semana: vira o ano ISO
+        # (2026/53 -> 2027/1) em vez de pedir 2026/54. URL fora do padrão
+        # .../YYYY/W mantém o comportamento antigo (W, W+1, ...).
+        semanasUrl = semana_meio.semanas_da_url(urlEnviada, qntdSemanas)
+        urlsSemanas = (
+            [u for u, _ in semanasUrl] if semanasUrl
+            else [base_url + "/" + str(i) for i in range(x, y)]
+        )
+
         print("Iniciando Busca de URL Semanas ")
-        for i in range(x, y):
-            sem_num = i - x + 1
+        for idx_sem, url in enumerate(urlsSemanas):
+            i = url.rsplit("/", 1)[-1]
+            sem_num = idx_sem + 1
             if progress_cb:
                 pct = int(sem_num / qntdSemanas * 30)
                 progress_cb(f"Buscando reunião semana {sem_num}...", pct)
-            url = base_url + "/" + str(i)
             link = webscrapper.webscrapper.executarBuscaURL(url)
             if not link:
                 raise ValueError(
@@ -521,11 +541,10 @@ class s140:
             semana['Participantes'] = participantes
 
             if salvar_imediatamente:
-                ano = datetime.datetime.now().year
                 dados_reuniao = {
-                    'ano': ano,
+                    # ano/data_reuniao = 1º dia da semana; gerado_em = agora
+                    **semana_meio.campos_data_reuniao(semana),
                     'semana': semana['semana'],
-                    'data_reuniao': datetime.datetime.now().isoformat(),
                     'presidente': participantes['Presidente'],
                     'oracao_inicial': participantes['OracaoInicial'],
                     'tesouro': participantes['Tesouro'],
@@ -741,11 +760,10 @@ class s140:
                 semana['Participantes'] = participantes
                 
                 # Salvar no banco de dados
-                ano = datetime.datetime.now().year
                 dados_reuniao = {
-                    'ano': ano,
+                    # ano/data_reuniao = 1º dia da semana; gerado_em = agora
+                    **semana_meio.campos_data_reuniao(semana),
                     'semana': semana['semana'],
-                    'data_reuniao': datetime.datetime.now().isoformat(),
                     'presidente': participantes.get('Presidente', 'não possui'),
                     'oracao_inicial': participantes.get('OracaoInicial', 'não possui'),
                     'tesouro': participantes.get('Tesouro', 'não possui'),
@@ -899,11 +917,10 @@ class s140:
             participantes = semana['Participantes']
             
             # Primeiro salva a reunião completa
-            ano = datetime.datetime.now().year
             dados_reuniao = {
-                'ano': ano,
+                # ano/data_reuniao = 1º dia da semana; gerado_em = agora
+                **semana_meio.campos_data_reuniao(semana),
                 'semana': semana['semana'],
-                'data_reuniao': datetime.datetime.now().isoformat(),
                 'presidente': participantes['Presidente'],
                 'oracao_inicial': participantes['OracaoInicial'],
                 'tesouro': participantes['Tesouro'],

@@ -348,7 +348,8 @@ transferir_historico(origem, destino, atualizar_reunioes=True)
                                         # Move o histórico de um publicador para outro
                                         # (mescla sem duplicar parte+data, zera a origem e,
                                         # por padrão, troca o nome nas reuniões já salvas)
-contar_reunioes_por_publicador()        # Estatísticas
+listar_participacoes_brutas()           # Dashboards (SDD 19): uma linha por entrada do histórico
+listar_publicadores_resumo()            # Dashboards: nome + privilégios
 ```
 
 **Critérios por Parte (seleção automática):**
