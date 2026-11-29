@@ -42,11 +42,14 @@ Gerencia designações de áudio, vídeo, microfone e indicadores por mês. Gera
 
 ## Dashboards
 
-Quatro modos, um por categoria de parte — as contagens são disjuntas e nunca se somam (ver `src/database/partes.py`):
+Reescrito no SDD 19 (`to-do/19-dashboard-confiavel.md`). As três categorias de parte continuam disjuntas e nunca se somam (ver `src/database/partes.py`).
 
-- **Meio de Semana - Publicador** (barras) — partes do programa do S140, com filtro opcional por parte.
-- **Meio de Semana - Reunião** (barras) — quantas reuniões de meio de semana cada publicador participou (1x por reunião).
-- **Final de Semana** (tabela) — Leitura Sentinela e Presidente Final Semana.
-- **Designações Salão** (tabela) — trabalho na reunião: áudio, vídeo, microfone, indicador.
+**Barra de filtros** (vale para todas as abas): Período (todo o período, cada ano, últimos 3/6/12 meses) · Tipo de ano (civil jan–dez / de serviço set–ago, rotulado "2025/26") · Grupo (Anciãos, Servos, Anciãos + Servos, Publicadores, Irmãs, Não batizados) · "Incluir quem não participou" · busca por nome. Com período ativo, um link vermelho "N participações sem data — ver" lista o que ficou fora do filtro (nada é descartado em silêncio).
 
-Uma legenda fixa no topo da janela lembra a separação. Gráficos com matplotlib na própria janela; contagens via `dashboard_service`.
+**Abas:**
+- **Visão geral** — cards (reuniões, partes designadas, publicadores que participaram/total), barras por mês (meio de semana × fim de semana × salão) e lista de parados há mais de 8 semanas.
+- **Por publicador** — TODOS os publicadores do grupo: Meio de Semana, Final de Semana, Salão, Total, última participação, semanas desde a última. Parados/nunca em vermelho; duplo clique abre o histórico da pessoa no período.
+- **Meio de semana por parte** — matriz publicador × parte, células "titular+ajudante" (ex.: `2+1`); filtro de parte.
+- **Final de semana** (Leitura Sentinela, Presidente) e **Salão** (áudio, vídeo, microfone, indicador).
+
+Todas as tabelas ordenam clicando no cabeçalho (`views/dashboard_widgets.TabelaOrdenavel`). "Exportar CSV" exporta a aba visível (`;`, utf-8-sig — abre direto no Excel pt-BR). Mudar filtro recarrega só a aba visível. Lógica pura em `views/dashboard_logic.py`; dados via `dashboard_service`.

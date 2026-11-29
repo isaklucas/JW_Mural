@@ -38,3 +38,11 @@ def test_mixin_de_minutas_importa():
     from views.minutas_view import MinutasMixin
     for metodo in ("escolher_modo_final_semana", "criar_reuniao_final_semana_minutas", "editor_minutas"):
         assert hasattr(MinutasMixin, metodo)
+
+
+def test_mixin_de_dashboards_importa():
+    """SDD 19: a tela consome FiltroDashboard/GRUPOS do service."""
+    from views.dashboards_view import DashboardsMixin
+    from views import dashboard_widgets
+    assert hasattr(DashboardsMixin, "dashboards")
+    assert callable(dashboard_widgets.abrir_lista)

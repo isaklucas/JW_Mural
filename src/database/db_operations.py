@@ -16,9 +16,17 @@ from .partes import (
     eh_designacao_trabalho,
     eh_participacao_final_semana,
     eh_participacao_meio_semana,
+    eh_participacao_reuniao,
     somente_meio_semana,
 )
+import re
 import util.comandosUteis as util
+from util.datas import parse_data_historico, data_iso as _data_iso, ano_do_texto
+
+PAPEL_TITULAR = "titular"
+PAPEL_AJUDANTE = "ajudante"
+
+_RE_ANO_4 = re.compile(r'\b\d{4}\b')
 
 # Configurar logging
 logging.basicConfig(level=logging.INFO)
@@ -192,19 +200,32 @@ class DatabaseOperations:
         try:
             # Se houver /, divide os nomes e processa cada um
             if '/' in nome:
-                nomes = [n.strip() for n in nome.split('/')]
-                for nome_individual in nomes:
-                    if nome_individual:  # Verifica se não está vazio
-                        self._update_parte_individual(nome_individual, parte, semana)
+                nomes = [n.strip() for n in nome.split('/') if n.strip()]
+                for i, nome_individual in enumerate(nomes):
+                    papel = PAPEL_TITULAR if i == 0 else PAPEL_AJUDANTE
+                    self._update_parte_individual(nome_individual, parte, semana, papel=papel)
                 return
             else:
                 self._update_parte_individual(nome, parte, semana)
-                
+
         except Exception as e:
             logger.error(f"Erro ao atualizar publicador: {str(e)}")
             raise
-            
-    def _update_parte_individual(self, nome, parte, semana):
+
+    @staticmethod
+    def _data_participacao_avulsa(semana, ano_padrao=None):
+        """Texto de `historico[].data` para `update_parte`.
+
+        Só acrescenta o ano quando `semana` ainda não cita um ano de 4 dígitos
+        (antes o ano atual era colado sempre, gerando "... de 2027 de 2026").
+        """
+        semana = str(semana or '').strip()
+        if _RE_ANO_4.search(semana):
+            return semana
+        ano = ano_padrao or datetime.datetime.now().year
+        return f"{semana} de {ano}"
+
+    def _update_parte_individual(self, nome, parte, semana, papel=PAPEL_TITULAR):
         """
         Atualiza a parte de um único publicador
         """
@@ -218,20 +239,15 @@ class DatabaseOperations:
             nome = nome_resolvido
             logger.info(f"Atualizando publicador {nome}")
 
-            ano = datetime.datetime.now().year
-            data_participacao = f"{semana} de {ano}"
-            
+            data_participacao = self._data_participacao_avulsa(semana)
+            entrada = self._nova_entrada_historico(parte, data_participacao, papel)
+
             if self.db_type == 'mongodb':
                 result = self.db.update_one(
                     {"nome": nome.strip()},
                     {
                         "$set": {"ultima_parte": data_participacao},
-                        "$push": {
-                            "historico": {
-                                "parte": parte,
-                                "data": data_participacao
-                            }
-                        }
+                        "$push": {"historico": entrada}
                     }
                 )
                 if result.matched_count == 0:
@@ -242,14 +258,31 @@ class DatabaseOperations:
                     UpdateExpression="set ultima_parte = :p, historico = list_append(if_not_exists(historico, :empty_list), :h)",
                     ExpressionAttributeValues={
                         ":p": data_participacao,
-                        ":h": [{"parte": parte, "data": data_participacao}],
+                        ":h": [entrada],
                         ":empty_list": []
                     }
                 )
-                
+
         except Exception as e:
             logger.error(f"Erro ao atualizar publicador individual: {str(e)}")
             raise
+
+    @staticmethod
+    def _nova_entrada_historico(parte, data_participacao, papel=PAPEL_TITULAR,
+                                data_iso=None, ano_padrao=None):
+        """Entrada de `historico` no formato do SDD 19 (contrato 6.2).
+
+        `data` continua sendo o texto usado como chave de purga; `data_iso` é a
+        data normalizada (ou None quando o texto não tem mês reconhecível).
+        """
+        if not data_iso:
+            data_iso = _data_iso(data_participacao, ano_padrao)
+        return {
+            "parte": parte,
+            "data": data_participacao,
+            "data_iso": data_iso,
+            "papel": papel if papel in (PAPEL_TITULAR, PAPEL_AJUDANTE) else PAPEL_TITULAR,
+        }
 
     def limpar_historico_todos(self):
         try:
@@ -402,6 +435,9 @@ class DatabaseOperations:
                     },
                     "estudo_congregacao": dados_reuniao['estudo_congregacao'],
                     "oracao_final": dados_reuniao['oracao_final'],
+                    # Momento em que o programa foi gerado (data_reuniao agora é a
+                    # data ISO da semana; docs antigos guardavam o timestamp nela).
+                    "gerado_em": dados_reuniao.get('gerado_em'),
                     "ultima_atualizacao": datetime.datetime.now().isoformat()
                 }
             }
@@ -445,6 +481,10 @@ class DatabaseOperations:
         """
         try:
             data_participacao = f"Semana {dados_reuniao['semana']} de {dados_reuniao['ano']}"
+            # Data normalizada da semana: usa a enviada pelo fluxo (se houver) ou
+            # parseia o texto gravado.
+            data_iso_semana = dados_reuniao.get('data_iso') or _data_iso(
+                data_participacao, dados_reuniao.get('ano'))
 
             # Regravar a semana é reescrita, não acréscimo: sem purgar antes, quem
             # foi TROCADO continuaria com a participação no histórico (órfã) — o
@@ -479,8 +519,10 @@ class DatabaseOperations:
                 if nome and nome != "não possui":
                     # Se houver /, divide os nomes e processa cada um
                     if '/' in nome:
-                        nomes = [n.strip() for n in nome.split('/')]
-                        for nome_individual in nomes:
+                        # "A / B": A é o titular, os demais são ajudantes.
+                        nomes = [n.strip() for n in nome.split('/') if n.strip()]
+                        for indice_nome, nome_individual in enumerate(nomes):
+                            papel = PAPEL_TITULAR if indice_nome == 0 else PAPEL_AJUDANTE
                             if nome_individual:  # Verifica se não está vazio
                                 nome_formatado = util.ComandosUteis.TitleCase(nome_individual.strip())
                                 
@@ -502,7 +544,9 @@ class DatabaseOperations:
                                     participantes_partes[nome_formatado] = [parte]
                                     
                                 # Atualizar histórico
-                                self._atualizar_historico_individual(nome_individual, parte, data_participacao)
+                                self._atualizar_historico_individual(
+                                    nome_individual, parte, data_participacao,
+                                    papel=papel, data_iso=data_iso_semana)
                     else:
                         nome_formatado = util.ComandosUteis.TitleCase(nome.strip())
                         
@@ -524,8 +568,9 @@ class DatabaseOperations:
                             participantes_partes[nome_formatado] = [parte]
                             
                         # Atualizar histórico
-                        self._atualizar_historico_individual(nome, parte, data_participacao)
-            
+                        self._atualizar_historico_individual(
+                            nome, parte, data_participacao, data_iso=data_iso_semana)
+
             # Exibir informações sobre publicadores com múltiplas partes
             for nome, partes in participantes_partes.items():
                 if len(partes) > 1:
@@ -634,8 +679,9 @@ class DatabaseOperations:
     def _remover_entrada_historico(self, collection, nome, parte, data):
         """Tira UMA ocorrência de (parte, data) do histórico do publicador.
 
-        Retorna True se removeu. Remove uma só: se a mesma parte foi gravada
-        duas vezes na mesma data, cada chamada apaga uma.
+        Retorna a entrada removida (dict, truthy) ou False se não achou. Remove
+        uma só: se a mesma parte foi gravada duas vezes na mesma data, cada
+        chamada apaga uma.
         """
         doc = collection.find_one({"nome": nome}, {"historico": 1})
         historico = (doc or {}).get("historico", []) or []
@@ -646,13 +692,14 @@ class DatabaseOperations:
         )
         if indice is None:
             return False
+        removida = historico[indice]
         novo = historico[:indice] + historico[indice + 1:]
         collection.update_one(
             {"nome": nome},
             {"$set": {"historico": novo,
                       "ultima_parte": novo[-1]["data"] if novo else ""}}
         )
-        return True
+        return dict(removida) or True
 
     def remover_participacao(self, nome, parte, data, atualizar_reuniao=True):
         """Remove UMA participação (parte + data) do histórico de um publicador.
@@ -720,16 +767,22 @@ class DatabaseOperations:
                 return resultado
 
             _, collection_publicadores = self._obter_db_e_collections_mongodb()
-            if not self._remover_entrada_historico(collection_publicadores, origem, parte, data):
+            removida = self._remover_entrada_historico(collection_publicadores, origem, parte, data)
+            if not removida:
                 resultado["message"] = f"'{origem}' não tem '{parte}' em '{data}'"
                 return resultado
+            removida = removida if isinstance(removida, dict) else {}
 
             doc_destino = collection_publicadores.find_one({"nome": destino}, {"historico": 1})
             historico_destino = (doc_destino or {}).get("historico", []) or []
             ja_tem = any(h.get("parte") == parte and h.get("data") == data
                          for h in historico_destino)
             if not ja_tem:
-                historico_destino = historico_destino + [{"parte": parte, "data": data}]
+                # O destino herda a participação inteira (data_iso e papel inclusos).
+                nova = self._nova_entrada_historico(
+                    parte, data, removida.get("papel") or PAPEL_TITULAR,
+                    data_iso=removida.get("data_iso"))
+                historico_destino = historico_destino + [nova]
                 collection_publicadores.update_one(
                     {"nome": destino},
                     {"$set": {"historico": historico_destino,
@@ -754,11 +807,17 @@ class DatabaseOperations:
             resultado["message"] = f"Erro ao reatribuir participação: {str(e)}"
             return resultado
 
-    def _atualizar_historico_individual(self, nome, parte, data_participacao):
+    def _atualizar_historico_individual(self, nome, parte, data_participacao,
+                                        papel=PAPEL_TITULAR, data_iso=None, ano_padrao=None):
         """
-        Atualiza o histórico de um único publicador
+        Atualiza o histórico de um único publicador.
+
+        Grava `{parte, data, data_iso, papel}` (SDD 19, contrato 6.2). A
+        deduplicação continua por (parte, data).
         """
         try:
+            entrada_nova = self._nova_entrada_historico(
+                parte, data_participacao, papel, data_iso=data_iso, ano_padrao=ano_padrao)
             nome_resolvido = self._resolver_nome(nome)
             if not nome_resolvido:
                 # Publicador desconhecido: cria direto, sem diálogo de confirmação.
@@ -788,12 +847,7 @@ class DatabaseOperations:
                             {"nome": nome.strip()},
                             {
                                 "$set": {"ultima_parte": data_participacao},
-                                "$push": {
-                                    "historico": {
-                                        "parte": parte,
-                                        "data": data_participacao
-                                    }
-                                }
+                                "$push": {"historico": entrada_nova}
                             }
                         )
                 else:
@@ -823,7 +877,7 @@ class DatabaseOperations:
                             UpdateExpression="set ultima_parte = :p, historico = list_append(if_not_exists(historico, :empty_list), :h)",
                             ExpressionAttributeValues={
                                 ":p": data_participacao,
-                                ":h": [{"parte": parte, "data": data_participacao}],
+                                ":h": [entrada_nova],
                                 ":empty_list": []
                             }
                         )
@@ -1339,299 +1393,136 @@ class DatabaseOperations:
             logger.error(f"Erro ao atualizar publicador: {str(e)}")
             return False
 
-    def contar_reunioes_por_publicador(self):
-        """
-        Conta em quantas reuniões cada publicador participou, agrupando por mês
+    # ------------------------------------------------------------------
+    # Dashboard (SDD 19): "tabela de fatos" de participações
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _categoria_parte(parte):
+        """`meio_semana` | `final_semana` | `salao` (ou None se `parte` vazia)."""
+        if eh_designacao_trabalho(parte):
+            return "salao"
+        if eh_participacao_final_semana(parte):
+            return "final_semana"
+        if eh_participacao_reuniao(parte):
+            return "meio_semana"
+        return None
+
+    @staticmethod
+    def _linha_participacao(nome, entrada):
+        """Uma entrada de histórico -> linha plana do contrato 6.3 (ou None)."""
+        parte = entrada.get("parte")
+        categoria = DatabaseOperations._categoria_parte(parte)
+        if not categoria:
+            return None
+        data_texto = entrada.get("data") or ""
+        data = parse_data_historico(entrada.get("data_iso")) if entrada.get("data_iso") else None
+        if data is None:
+            data = parse_data_historico(data_texto)
+        papel = entrada.get("papel")
+        if papel not in (PAPEL_TITULAR, PAPEL_AJUDANTE):
+            papel = PAPEL_TITULAR
+        return {
+            "nome": nome,
+            "parte": parte,
+            "categoria": categoria,
+            "data_texto": data_texto,
+            "data": data,
+            "ano": data.year if data else ano_do_texto(data_texto),
+            "mes": data.month if data else None,
+            "papel": papel,
+        }
+
+    def listar_participacoes_brutas(self):
+        """Uma linha por entrada de `publicadores.historico` (SDD 19, contrato 6.3).
+
+        `{nome, parte, categoria, data_texto, data: date|None, ano, mes, papel}`.
+        `data` vem de `data_iso` quando gravado, senão do parse do texto; `ano`
+        cai para o ano citado no texto quando não há data. Só MongoDB.
         """
         try:
-            print("Iniciando método contar_reunioes_por_publicador...")
-            
             if self.db_type != 'mongodb':
-                print("Tipo de banco de dados não é MongoDB. Tipo:", self.db_type)
-                return {}
-                
-            collection_reunioes = self.db['reunioes']
-            collection_publicadores = self.db['publicadores']
-            
-            # Buscar todos os publicadores
-            publicadores = list(collection_publicadores.find({}, {"nome": 1, "_id": 0}))
-            print(f"Publicadores encontrados: {len(publicadores)}")
-            
-            if not publicadores:
-                print("Nenhum publicador encontrado no banco de dados.")
-                return {}
-                
-            nomes_publicadores = [p["nome"] for p in publicadores]
-            
-            # Buscar todas as reuniões
-            reunioes = list(collection_reunioes.find({}))
-            print(f"Reuniões encontradas: {len(reunioes)}")
-            
-            if not reunioes:
-                print("Nenhuma reunião encontrada no banco de dados.")
-                return {}
-            
-            # Dicionário para armazenar participações por publicador e mês
-            participacoes = {}
-            
-            # Processar cada reunião
-            for i, reuniao in enumerate(reunioes):
-                # Obter dados básicos da reunião para debug
-                semana = reuniao.get('semana', 'Desconhecida')
-                ano = reuniao.get('ano', 'Desconhecido')
-                
-                print(f"Processando reunião {i+1}/{len(reunioes)}: Semana {semana} de {ano}")
-                
-                # Obter ano e mês da reunião
-                try:
-                    data_reuniao = datetime.datetime.fromisoformat(reuniao.get('data_reuniao', ''))
-                    ano = data_reuniao.year
-                    mes = data_reuniao.month
-                    
-                    # Criar chave para o mês
-                    chave_mes = f"{mes:02d}/{ano}"
-                    print(f"  Data da reunião: {data_reuniao}, Chave do mês: {chave_mes}")
-                except Exception as e:
-                    # Se não conseguir extrair data, usar semana/ano
-                    semana = reuniao.get('semana', 'Desconhecida')
-                    ano = reuniao.get('ano', 9999)
-                    chave_mes = f"{semana}/{ano}"
-                    print(f"  Erro ao processar data: {e}, usando chave alternativa: {chave_mes}")
-                
-                # Lista de todos os participantes nesta reunião
-                participantes = []
-                
-                # Adicionar presidente
-                if reuniao.get('presidente') and reuniao.get('presidente') != "não possui":
-                    if '/' in reuniao['presidente']:
-                        participantes.extend([p.strip() for p in reuniao['presidente'].split('/')])
-                    else:
-                        participantes.append(reuniao['presidente'])
-                
-                # Adicionar oração inicial
-                if reuniao.get('oracao_inicial') and reuniao.get('oracao_inicial') != "não possui":
-                    if '/' in reuniao['oracao_inicial']:
-                        participantes.extend([p.strip() for p in reuniao['oracao_inicial'].split('/')])
-                    else:
-                        participantes.append(reuniao['oracao_inicial'])
-                
-                # Adicionar tesouro
-                if reuniao.get('tesouro') and reuniao.get('tesouro') != "não possui":
-                    if '/' in reuniao['tesouro']:
-                        participantes.extend([p.strip() for p in reuniao['tesouro'].split('/')])
-                    else:
-                        participantes.append(reuniao['tesouro'])
-                
-                # Adicionar joias espirituais
-                if reuniao.get('joias_espirituais') and reuniao.get('joias_espirituais') != "não possui":
-                    if '/' in reuniao['joias_espirituais']:
-                        participantes.extend([p.strip() for p in reuniao['joias_espirituais'].split('/')])
-                    else:
-                        participantes.append(reuniao['joias_espirituais'])
-                
-                # Adicionar leitura da bíblia
-                if reuniao.get('leitura_biblia') and reuniao.get('leitura_biblia') != "não possui":
-                    if '/' in reuniao['leitura_biblia']:
-                        participantes.extend([p.strip() for p in reuniao['leitura_biblia'].split('/')])
-                    else:
-                        participantes.append(reuniao['leitura_biblia'])
-                
-                # Adicionar escola ministerial
-                if 'escola' in reuniao:
-                    for parte in ['primeira_parte', 'segunda_parte', 'terceira_parte', 'quarta_parte']:
-                        if parte in reuniao['escola'] and reuniao['escola'][parte] and reuniao['escola'][parte] != "não possui":
-                            if '/' in reuniao['escola'][parte]:
-                                participantes.extend([p.strip() for p in reuniao['escola'][parte].split('/')])
-                            else:
-                                participantes.append(reuniao['escola'][parte])
-                
-                # Adicionar nossa vida cristã
-                if 'nossa_vida_crista' in reuniao:
-                    for parte in ['primeira_parte', 'segunda_parte']:
-                        if parte in reuniao['nossa_vida_crista'] and reuniao['nossa_vida_crista'][parte] and reuniao['nossa_vida_crista'][parte] != "não possui":
-                            if '/' in reuniao['nossa_vida_crista'][parte]:
-                                participantes.extend([p.strip() for p in reuniao['nossa_vida_crista'][parte].split('/')])
-                            else:
-                                participantes.append(reuniao['nossa_vida_crista'][parte])
-                
-                # Adicionar estudo de congregação
-                if reuniao.get('estudo_congregacao') and reuniao.get('estudo_congregacao') != "não possui":
-                    if '/' in reuniao['estudo_congregacao']:
-                        participantes.extend([p.strip() for p in reuniao['estudo_congregacao'].split('/')])
-                    else:
-                        participantes.append(reuniao['estudo_congregacao'])
-                
-                # Adicionar oração final
-                if reuniao.get('oracao_final') and reuniao.get('oracao_final') != "não possui":
-                    if '/' in reuniao['oracao_final']:
-                        participantes.extend([p.strip() for p in reuniao['oracao_final'].split('/')])
-                    else:
-                        participantes.append(reuniao['oracao_final'])
-                
-                # Padronizar nomes e remover duplicatas
-                participantes = [util.ComandosUteis.TitleCase(p) for p in participantes]
-                participantes = list(set(participantes))  # Remover duplicatas
-                
-                print(f"  Participantes encontrados: {len(participantes)}")
-                
-                # Adicionar participação ao contador para cada publicador
-                for nome in participantes:
-                    if nome in nomes_publicadores:
-                        if nome not in participacoes:
-                            participacoes[nome] = {}
-                        
-                        if chave_mes not in participacoes[nome]:
-                            participacoes[nome][chave_mes] = 0
-                        
-                        # Incrementar o contador (cada publicador só conta uma vez por reunião)
-                        participacoes[nome][chave_mes] += 1
-            
-            print(f"Contagem concluída. Publicadores com participações: {len(participacoes)}")
-            return participacoes
-                
+                return []
+            _, collection_publicadores = self._obter_db_e_collections_mongodb()
+            linhas = []
+            for pub in collection_publicadores.find({}, {"nome": 1, "historico": 1, "_id": 0}):
+                nome = pub.get("nome")
+                if not nome:
+                    continue
+                for entrada in pub.get("historico") or []:
+                    if not isinstance(entrada, dict):
+                        continue
+                    linha = self._linha_participacao(nome, entrada)
+                    if linha:
+                        linhas.append(linha)
+            return linhas
         except Exception as e:
-            logger.error(f"Erro ao contar reuniões por publicador: {str(e)}")
-            print(f"ERRO ao contar reuniões por publicador: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            return {}
+            logger.error(f"Erro ao listar participações: {str(e)}")
+            return []
+
+    def listar_publicadores_resumo(self):
+        """`[{nome, Anciao, Servo_Ministerial, sexo, batizado}]` de todos os publicadores."""
+        try:
+            if self.db_type != 'mongodb':
+                return []
+            _, collection_publicadores = self._obter_db_e_collections_mongodb()
+            campos = {"nome": 1, "Anciao": 1, "Servo_Ministerial": 1, "sexo": 1,
+                      "batizado": 1, "_id": 0}
+            resumo = []
+            for pub in collection_publicadores.find({}, campos):
+                if not pub.get("nome"):
+                    continue
+                resumo.append({
+                    "nome": pub["nome"],
+                    "Anciao": bool(pub.get("Anciao", False)),
+                    "Servo_Ministerial": bool(pub.get("Servo_Ministerial", False)),
+                    "sexo": pub.get("sexo") or "Masculino",
+                    "batizado": pub.get("batizado", True),
+                })
+            return resumo
+        except Exception as e:
+            logger.error(f"Erro ao listar resumo de publicadores: {str(e)}")
+            return []
 
     def contar_participacoes_unicas_por_reuniao(self):
-        """
-        Conta quantas reuniões de MEIO DE SEMANA cada publicador participou de
-        forma única. Cada reunião conta apenas 1x por publicador, mesmo que ele
-        tenha feito múltiplas partes.
+        """Em quantas reuniões de MEIO DE SEMANA cada publicador participou.
 
-        Lê apenas as partes do programa gravadas na collection `reunioes`
-        (presidente, orações, tesouro, joias, leitura, escola, vida cristã,
-        estudo). Designações de trabalho do salão vivem na collection
-        `designacoes_salao` e NÃO entram aqui — ver `database.partes`.
+        Fonte única: `publicadores.historico` (partes de meio de semana; salão e
+        fim de semana ficam de fora — ver `database.partes`). Cada reunião
+        (= `data` distinta) conta 1x por publicador, mesmo com várias partes.
+        Só aparecem nomes cadastrados em `publicadores`.
 
         Returns:
-            tuple: (total_reunioes, dict) onde dict é {nome_publicador: quantidade_reunioes} ordenado por quantidade
+            tuple: (total_reunioes, {nome: quantidade}) ordenado por quantidade desc.
+            `total_reunioes` = maior entre as reuniões salvas e as datas distintas
+            de meio de semana no histórico.
         """
         try:
             if self.db_type != 'mongodb':
                 logger.warning("Tipo de banco de dados não é MongoDB. Tipo: " + str(self.db_type))
                 return (0, {})
-            
-            # Acessar collection de reuniões (mesma lógica usada em outros métodos)
-            collection_reunioes = self.db['reunioes']
-            
-            # Buscar todas as reuniões
-            reunioes = list(collection_reunioes.find({}))
-            total_reunioes = len(reunioes)
-            
-            logger.info(f"Total de reuniões encontradas: {total_reunioes}")
-            
-            if not reunioes:
-                logger.info("Nenhuma reunião encontrada no banco de dados.")
-                return (0, {})
-            
-            # Dicionário para armazenar participações únicas por publicador
-            # {nome_publicador: set de reuniões onde participou}
-            participacoes_unicas = {}
-            
-            # Processar cada reunião
-            for i, reuniao in enumerate(reunioes):
-                # Identificador único da reunião (ano + semana)
-                ano = reuniao.get('ano', '')
-                semana = reuniao.get('semana', '')
-                id_reuniao = f"{ano}_{semana}"
-                
-                # Lista de todos os participantes nesta reunião
-                participantes = []
-                
-                # Adicionar presidente
-                if reuniao.get('presidente') and reuniao.get('presidente') != "não possui":
-                    if '/' in reuniao['presidente']:
-                        participantes.extend([p.strip() for p in reuniao['presidente'].split('/')])
-                    else:
-                        participantes.append(reuniao['presidente'])
-                
-                # Adicionar oração inicial
-                if reuniao.get('oracao_inicial') and reuniao.get('oracao_inicial') != "não possui":
-                    if '/' in reuniao['oracao_inicial']:
-                        participantes.extend([p.strip() for p in reuniao['oracao_inicial'].split('/')])
-                    else:
-                        participantes.append(reuniao['oracao_inicial'])
-                
-                # Adicionar tesouro
-                if reuniao.get('tesouro') and reuniao.get('tesouro') != "não possui":
-                    if '/' in reuniao['tesouro']:
-                        participantes.extend([p.strip() for p in reuniao['tesouro'].split('/')])
-                    else:
-                        participantes.append(reuniao['tesouro'])
-                
-                # Adicionar joias espirituais
-                if reuniao.get('joias_espirituais') and reuniao.get('joias_espirituais') != "não possui":
-                    if '/' in reuniao['joias_espirituais']:
-                        participantes.extend([p.strip() for p in reuniao['joias_espirituais'].split('/')])
-                    else:
-                        participantes.append(reuniao['joias_espirituais'])
-                
-                # Adicionar leitura da bíblia
-                if reuniao.get('leitura_biblia') and reuniao.get('leitura_biblia') != "não possui":
-                    if '/' in reuniao['leitura_biblia']:
-                        participantes.extend([p.strip() for p in reuniao['leitura_biblia'].split('/')])
-                    else:
-                        participantes.append(reuniao['leitura_biblia'])
-                
-                # Adicionar escola ministerial
-                if 'escola' in reuniao:
-                    for parte in ['primeira_parte', 'segunda_parte', 'terceira_parte', 'quarta_parte']:
-                        if parte in reuniao['escola'] and reuniao['escola'][parte] and reuniao['escola'][parte] != "não possui":
-                            if '/' in reuniao['escola'][parte]:
-                                participantes.extend([p.strip() for p in reuniao['escola'][parte].split('/')])
-                            else:
-                                participantes.append(reuniao['escola'][parte])
-                
-                # Adicionar nossa vida cristã
-                if 'nossa_vida_crista' in reuniao:
-                    for parte in ['primeira_parte', 'segunda_parte']:
-                        if parte in reuniao['nossa_vida_crista'] and reuniao['nossa_vida_crista'][parte] and reuniao['nossa_vida_crista'][parte] != "não possui":
-                            if '/' in reuniao['nossa_vida_crista'][parte]:
-                                participantes.extend([p.strip() for p in reuniao['nossa_vida_crista'][parte].split('/')])
-                            else:
-                                participantes.append(reuniao['nossa_vida_crista'][parte])
-                
-                # Adicionar estudo de congregação
-                if reuniao.get('estudo_congregacao') and reuniao.get('estudo_congregacao') != "não possui":
-                    if '/' in reuniao['estudo_congregacao']:
-                        participantes.extend([p.strip() for p in reuniao['estudo_congregacao'].split('/')])
-                    else:
-                        participantes.append(reuniao['estudo_congregacao'])
-                
-                # Adicionar oração final
-                if reuniao.get('oracao_final') and reuniao.get('oracao_final') != "não possui":
-                    if '/' in reuniao['oracao_final']:
-                        participantes.extend([p.strip() for p in reuniao['oracao_final'].split('/')])
-                    else:
-                        participantes.append(reuniao['oracao_final'])
-                
-                # Padronizar nomes e remover duplicatas (cada publicador conta 1x por reunião)
-                participantes_unicos = set([util.ComandosUteis.TitleCase(p) for p in participantes if p.strip()])
-                
-                # Adicionar participação única para cada publicador nesta reunião
-                for nome in participantes_unicos:
-                    if nome not in participacoes_unicas:
-                        participacoes_unicas[nome] = set()
-                    participacoes_unicas[nome].add(id_reuniao)
-            
-            # Converter sets para contagem
-            resultado = {nome: len(reunioes_participadas) for nome, reunioes_participadas in participacoes_unicas.items()}
-            
-            # Ordenar por quantidade (decrescente)
-            resultado_ordenado = dict(sorted(resultado.items(), key=lambda x: x[1], reverse=True))
-            
-            logger.info(f"Contagem concluída. Publicadores com participações únicas: {len(resultado_ordenado)}")
-            
-            return (total_reunioes, resultado_ordenado)
-            
+            _, collection_publicadores = self._obter_db_e_collections_mongodb()
+            por_nome = {}
+            datas = set()
+            for pub in collection_publicadores.find({}, {"nome": 1, "historico": 1, "_id": 0}):
+                nome = pub.get("nome")
+                if not nome:
+                    continue
+                for h in somente_meio_semana(pub.get("historico") or []):
+                    data = h.get("data")
+                    if not data:
+                        continue
+                    datas.add(data)
+                    por_nome.setdefault(nome, set()).add(data)
+            try:
+                total_reunioes = self.db['reunioes'].count_documents({})
+            except Exception:
+                total_reunioes = 0
+            total_reunioes = max(total_reunioes, len(datas))
+            resultado = {nome: len(d) for nome, d in por_nome.items()}
+            return (total_reunioes,
+                    dict(sorted(resultado.items(), key=lambda x: x[1], reverse=True)))
         except Exception as e:
             logger.error(f"Erro ao contar participações únicas por reunião: {str(e)}")
-            import traceback
-            traceback.print_exc()
             return (0, {})
 
     def contar_participacoes_por_parte(self, parte=None):
@@ -2379,11 +2270,16 @@ class DatabaseOperations:
             for i, semana in enumerate(dados.get('semanas', [])):
                 data_part = self._data_historico_final_semana(semana, i, ano, nome_mes)
                 presidente = semana.get('presidente', '')
+                data_iso_semana = semana.get('data_iso')
                 if presidente:
-                    self._atualizar_historico_individual(presidente, "Presidente Final Semana", data_part)
+                    self._atualizar_historico_individual(
+                        presidente, "Presidente Final Semana", data_part,
+                        data_iso=data_iso_semana, ano_padrao=ano)
                 leitor = semana.get('leitor_sentinela', '')
                 if leitor:
-                    self._atualizar_historico_individual(leitor, "Leitura Sentinela", data_part)
+                    self._atualizar_historico_individual(
+                        leitor, "Leitura Sentinela", data_part,
+                        data_iso=data_iso_semana, ano_padrao=ano)
             
             return {"success": True, "message": "Reunião salva"}
         except Exception as e:
@@ -2564,18 +2460,19 @@ class DatabaseOperations:
             nome_mes = meses_pt.get(mes, str(mes))
             for i, semana in enumerate(dados.get('semanas', [])):
                 data_part = semana.get('data', f"Semana {i + 1} de {nome_mes} de {ano}")
+                extra = {"data_iso": semana.get('data_iso'), "ano_padrao": ano}
                 if semana.get('audio'):
-                    self._atualizar_historico_individual(semana['audio'], PARTE_SALAO_AUDIO, data_part)
+                    self._atualizar_historico_individual(semana['audio'], PARTE_SALAO_AUDIO, data_part, **extra)
                 if semana.get('video'):
-                    self._atualizar_historico_individual(semana['video'], PARTE_SALAO_VIDEO, data_part)
+                    self._atualizar_historico_individual(semana['video'], PARTE_SALAO_VIDEO, data_part, **extra)
                 for nome in (semana.get('microfone') or '').split('/'):
                     nome = nome.strip()
                     if nome:
-                        self._atualizar_historico_individual(nome, PARTE_SALAO_MICROFONE, data_part)
+                        self._atualizar_historico_individual(nome, PARTE_SALAO_MICROFONE, data_part, **extra)
                 for nome in (semana.get('indicadores') or '').split('/'):
                     nome = nome.strip()
                     if nome:
-                        self._atualizar_historico_individual(nome, PARTE_SALAO_INDICADOR, data_part)
+                        self._atualizar_historico_individual(nome, PARTE_SALAO_INDICADOR, data_part, **extra)
             return {"success": True, "message": "Designações salvas"}
         except Exception as e:
             logger.error(f"Erro ao salvar designações salão: {str(e)}")

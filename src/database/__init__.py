@@ -27,6 +27,7 @@ buscar_designacoes_salao                = db_ops.buscar_designacoes_salao
 excluir_designacoes_salao               = db_ops.excluir_designacoes_salao
 contar_designacoes_salao_por_publicador = db_ops.contar_designacoes_salao_por_publicador
 contar_participacoes_final_semana_por_publicador = db_ops.contar_participacoes_final_semana_por_publicador
+listar_ancios = db_ops.listar_ancios
 
 __all__ = [
     'post',
@@ -52,5 +53,6 @@ __all__ = [
     'excluir_designacoes_salao',
     'contar_designacoes_salao_por_publicador',
     'contar_participacoes_final_semana_por_publicador',
+    'listar_ancios',
     'db_ops'
 ]
